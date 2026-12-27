@@ -1,11 +1,24 @@
-import os, secrets
+import json, os, secrets, time
+import onnxruntime as ort
+from piper_tts.config import PiperConfig
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from piper_tts import PiperVoice
 
 key = os.environ['TTS_KEY']
 if len(key) < 32:
     raise ValueError('TTS_KEY')
-voice = PiperVoice.load(os.getenv('MODEL', 'ru_RU-ruslan-medium.onnx'))
+model = os.getenv('MODEL', 'ru_RU-ruslan-medium.onnx')
+# Avoid busy-waiting on a shared, CPU-limited instance.
+opts = ort.SessionOptions()
+opts.intra_op_num_threads = 1
+opts.inter_op_num_threads = 1
+opts.add_session_config_entry('session.intra_op.allow_spinning', '0')
+opts.add_session_config_entry('session.inter_op.allow_spinning', '0')
+with open(model + '.json', encoding='utf-8') as config:
+    voice = PiperVoice(
+        session=ort.InferenceSession(model, sess_options=opts, providers=['CPUExecutionProvider']),
+        config=PiperConfig.from_dict(json.load(config)),
+    )
 if voice.config.sample_rate != 22050:
     raise ValueError('Expected 22050 Hz')
 
@@ -29,6 +42,7 @@ class Handler(BaseHTTPRequestHandler):
             text = self.rfile.read(n).decode().strip()
             if not 0 < len(text) <= 300:
                 return self.send_error(400)
+            started = time.monotonic()
             pcm = bytearray()
             for chunk in voice.synthesize(text):
                 pcm.extend(chunk.audio_int16_bytes)
@@ -36,6 +50,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send_error(413)
         except ValueError:
             return self.send_error(400)
+        elapsed = round(1000 * (time.monotonic() - started))
+        print(f'synth_ms={elapsed} audio_ms={len(pcm)*1000//44100}', flush=True)
         self.send_response(200)
         self.send_header('Content-Type','application/octet-stream')
         self.send_header('Content-Length',str(len(pcm)))
